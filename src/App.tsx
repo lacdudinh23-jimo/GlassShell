@@ -58,7 +58,7 @@ function useFocusTimer(){
  const [left,remaining]=useState(Number(localStorage.sessionLeft??length*60))
  const running=until>0
  useEffect(()=>{
-  if(!running)return
+  if(!running||dock)return
   const tick=()=>{
    const n=Math.max(0,Math.ceil((until-Date.now())/1000))
    remaining(n)
@@ -140,6 +140,7 @@ function StartIcon({item:[id,label]}:{item:Entry}){
     canvas.width=canvas.height=size
     canvas.getContext('2d')?.putImageData(new ImageData(new Uint8ClampedArray(data),size,size),0,0)
     const url=canvas.toDataURL()
+    if(images.size>=72)images.delete(images.keys().next().value!)
     images.set(id,url)
     if(live)setImage(url)
    }).catch(()=>{})
@@ -158,14 +159,14 @@ function useApps(){
  useEffect(()=>{
   const sync=(event:StorageEvent)=>{
    if(event.key==='glassPins')save(savedPins())
-   if(dock&&event.key==='appLibrary')fill(JSON.parse(event.newValue||'[]'))
+   if(dock&&event.key==='appLibrary')refresh(v=>v+1)
   }
   window.addEventListener('storage',sync)
   if(!dock&&native){
     note('Đang đọc Start Menu…')
     invoke<Entry[]>('installed').then(entries=>{
       const list=entries.map(([id,label]):Entry=>['win:'+id,label])
-      fill(list);localStorage.appLibrary=JSON.stringify(list);note('')
+      fill(list);localStorage.appLibrary=String(Date.now());note('')
     }).catch(()=>note('Không đọc được Start Menu'))
   }
   return ()=>window.removeEventListener('storage',sync)
@@ -238,10 +239,16 @@ function TaskList({items,pins,run,toggle,horizontal,reorder}:{reorder:(from:numb
  })}
  {unpinned.map(([key,group])=><TaskIcon key={key} task={group.find(t=>t[3])||group[0]} activate={()=>switchTo(key,group)}/>)}</Lagoon></div></div>
 }
+function stable<T>(value:T){
+ return (old:T)=>JSON.stringify(old)===JSON.stringify(value)?old:value
+}
 function Shell(){
+ const [fullscreen,game]=useState(false),[saving,savePower]=useState(false)
  const [side,place]=useState(Number(localStorage.railSide)||0)
  const horizontal=side%2===1
  const [switcher,enable]=useState(localStorage.glassAlt==='1')
+ const [desktopMode,managed]=useState(false)
+ const [reflow,refreshArea]=useState(0)
  const [version,bump]=useState(0),[over,dragging]=useState(false)
  const [windows,showWindows]=useState<Task[]>([]),[cursor,index]=useState(0)
  const [page,set]=useState<Page>('closed'),[query,search]=useState(''),[now,time]=useState(new Date())
@@ -252,7 +259,7 @@ function Shell(){
  const [name,identify]=useState('Windows')
  const focus=useFocusTimer()
  const {library,pins,toggle,status,reorder,reload}=useApps()
- const quota=useQuota(dock||page==='perf')
+ const quota=useQuota((dock&&wide&&!fullscreen)||page==='perf')
  const startWasOpen=useRef(false)
  const newShot=useClipboardTracker(!dock)
  const [showClips,openClips]=useState(false)
@@ -286,7 +293,7 @@ function Shell(){
   localStorage.glassPage=page
  },[open,page])
  useEffect(()=>{
-  if(!dock||!native)return
+  if(!dock||!native||fullscreen)return
   let live=true
   let order:number[]=[]
   let first=true
@@ -298,7 +305,7 @@ function Shell(){
     const added=ids.filter(id=>!order.includes(id))
     order=[...order.filter(id=>ids.includes(id)),...added]
     items.sort((a,b)=>order.indexOf(a[0])-order.indexOf(b[0]))
-    showTasks(items)
+    showTasks(stable(items))
     if(added.length&&!first&&auto){
       fold(false);widen(true);releaseLater(3500)
     }
@@ -315,9 +322,9 @@ function Shell(){
   window.addEventListener('storage',sync)
   window.addEventListener('power-closed',done)
   read()
-  const timer=setInterval(read,1250)
+  const timer=setInterval(read,saving?3000:wide?1500:2200)
   return ()=>{live=false;clearInterval(timer);window.removeEventListener('storage',sync);window.removeEventListener('power-closed',done)}
- },[auto])
+ },[auto,fullscreen,saving,wide])
  const go=(p:Page)=>{
    cancel();fold(false);activePage.current=p;set(p);search('');showAll(false);openClips(false)
  }
@@ -383,20 +390,56 @@ function Shell(){
    if(!open&&!guard.current)pending.current=window.setTimeout(openPill,hidden?130:60)
  }
  useEffect(()=>{
-   if(!native||dock)return
-   let live=true
-   const sample=async()=>{
-    const state=await invoke<[boolean,number]|null>('overlap').catch(()=>null)
-    if(!state||!live)return
-    const [hit,id]=state
-    occlude(hit)
-    if(focusId.current!==id&&!over&&activePage.current!=="folders"&&activePage.current!=="switch"&&!apps&&!hovering.current&&open&&!closing)close()
-    focusId.current=id
+   if(!native)return
+   function change(e:Event){
+      const [hit,id,full,saver,external]=(e as CustomEvent<[boolean,number,boolean,boolean,boolean]>).detail
+      game(full);savePower(saver)
+      if(dock||!external)return
+      occlude(hit)
+      if(focusId.current!==id&&!over&&activePage.current!=="folders"&&activePage.current!=="switch"&&!apps&&!hovering.current&&open&&!closing)close()
+      focusId.current=id
    }
-   sample()
-   const timer=setInterval(sample,360)
-   return ()=>{live=false;clearInterval(timer)}
- },[auto,wide,open,closing,over,apps])
+   window.addEventListener('desktop-change',change)
+   return ()=>window.removeEventListener('desktop-change',change)
+ },[open,closing,over,apps])
+ useEffect(()=>{if(native&&!dock)void invoke('observe_desktop')},[])
+ useEffect(()=>{
+   if(!native)return
+   let timer=0,low=false
+   const target=(value:boolean)=>{
+     if(value===low)return
+     low=value;void invoke('memory_target',{low}).catch(()=>{})
+   }
+   const idle=(event:PointerEvent)=>{
+      if(event.relatedTarget)return
+      clearTimeout(timer)
+      if(fullscreen||(!open&&!dock)||(dock&&!wide))target(true)
+      else timer=window.setTimeout(()=>target(true),saving?6000:15000)
+   }
+   const wake=()=>{clearTimeout(timer);target(false);timer=window.setTimeout(()=>target(true),saving?6000:15000)}
+   window.addEventListener('pointerover',wake)
+   window.addEventListener('pointerout',idle)
+   if(fullscreen)target(true)
+   else timer=window.setTimeout(()=>target(true),saving?6000:15000)
+   return ()=>{
+     clearTimeout(timer);window.removeEventListener('pointerover',wake);window.removeEventListener('pointerout',idle)
+     target(false)
+   }
+ },[open,wide,fullscreen,saving])
+ useEffect(()=>{
+   if(!native)return
+   let live=true,interval=0,check=0
+   const ping=()=>invoke<boolean>('desktop_pulse')
+   ping().then(on=>{
+     if(!on||!live)return
+     managed(true)
+     if(!dock&&localStorage.managedAlt===undefined){localStorage.managedAlt='1';enable(true)}
+     else if(!dock)enable(localStorage.managedAlt==='1')
+     interval=window.setInterval(()=>void ping().catch(()=>{}),3000)
+     check=window.setTimeout(()=>refreshArea(n=>n+1),3800)
+   }).catch(()=>{})
+   return ()=>{live=false;clearInterval(interval);clearTimeout(check)}
+ },[])
  const expanded=dock?wide:open
  const tucked=!expanded&&hidden&&!newShot
  useEffect(()=>{
@@ -429,27 +472,27 @@ function Shell(){
    }
    move().catch(()=>{msg('Không thể đặt vị trí cửa sổ');finish()})
    return ()=>{stopped=true;cancelAnimationFrame(frame)}
- },[expanded,apps,closing,tucked,auto,side])
+ },[expanded,apps,closing,tucked,auto,side,reflow])
  useEffect(()=>cancel,[])
  useEffect(()=>{
-  if(native&&(open||dock)){
+  if(native&&!fullscreen&&(dock?wide:page==='home'||page==='perf')){
    let live=true
    let generation=0
    const read=()=>{
     const request=++generation
     const current=()=>live&&request===generation
-    invoke<[boolean|null,boolean|null]>('radio_states').then(v=>{if(current())setPower(v)}).catch(()=>{if(current())setPower([null,null])})
-    invoke<string[]>('bluetooth').then(v=>{if(current())bt(v)}).catch(()=>{if(current())bt([])})
-    invoke<[string,number]>('wifi').then(v=>{if(current())net(v)}).catch(()=>{if(current())net(null)})
+    invoke<[boolean|null,boolean|null]>('radio_states').then(v=>{if(current())setPower(stable(v))}).catch(()=>{if(current())setPower([null,null])})
+    invoke<string[]>('bluetooth').then(v=>{if(current())bt(stable(v))}).catch(()=>{if(current())bt([])})
+    invoke<[string,number]>('wifi').then(v=>{if(current())net(stable<[string,number]|null>(v))}).catch(()=>{if(current())net(null)})
    }
    read()
-   const timer=setInterval(read,5000)
+   const timer=setInterval(read,saving?20000:dock?10000:5000)
    const sync=(e:StorageEvent)=>{if(e.key==='radioChanged')read()}
    window.addEventListener('storage',sync)
    window.addEventListener('refresh-radio',read)
    return ()=>{live=false;clearInterval(timer);window.removeEventListener('storage',sync);window.removeEventListener('refresh-radio',read)}
   }
- },[open])
+ },[page,wide,saving,fullscreen])
  const [recent,history]=useState<string[]>(()=>JSON.parse(localStorage.glassRecent||'[]'))
  const [selected,pick]=useState(0)
  useEffect(()=>pick(0),[query,apps])
@@ -460,8 +503,8 @@ function Shell(){
     close()
   }).catch(()=>msg('Không mở được ứng dụng'))
  }
- const sound=(value:number|null=null,toggle=false)=>invoke<[number,boolean]>('volume',{value,toggle}).then(audio).catch(()=>audio([-1,false]))
- const music=(action='')=>invoke<Song>('media',{action}).then(track).catch(()=>track(null))
+ const sound=(value:number|null=null,toggle=false)=>invoke<[number,boolean]>('volume',{value,toggle}).then(v=>audio(stable(v))).catch(()=>audio([-1,false]))
+ const music=(action='')=>invoke<Song>('media',{action}).then(v=>track(stable<Song|null>(v))).catch(()=>track(null))
 
  useEffect(()=>{
   if(native&&!dock)invoke<string>('profile').then(identify)
@@ -476,18 +519,22 @@ function Shell(){
   return ()=>{window.removeEventListener('open-panel',route);window.removeEventListener('storage',sync)}
  },[closing])
  useEffect(()=>{
+  if(fullscreen||(dock&&!wide))return
+  const details=page==='home'||page==='perf'
+  let live=true
   function refresh(){
-   time(new Date())
+   const stamp=new Date()
+   time(old=>Math.floor(old.getTime()/60000)===Math.floor(stamp.getTime()/60000)?old:stamp)
    if(native){
-    invoke<number[]>('stats').then(update)
-    if(open||dock)sound()
-    if(!dock)music()
+    if(details||dock||!open)invoke<number[]>('stats',{details}).then(v=>{if(live)update(stable(v))})
+    if(details||dock)sound()
+    if(page==='home')music()
    }
   }
   refresh()
-  const timer=setInterval(refresh,open?3000:dock?6000:15000)
-  return ()=>clearInterval(timer)
- },[open])
+  const timer=setInterval(refresh,details?3000:saving?20000:dock?6500:15000)
+  return ()=>{live=false;clearInterval(timer)}
+ },[page,wide,fullscreen,saving])
  useEffect(()=>{
   const resize=()=>document.documentElement.style.setProperty('--scale',String(Math.min(innerWidth/(dock?(horizontal?700:wide?56:2):apps?730:open?886:188),innerHeight/(dock?(horizontal?wide?56:2:600):apps?486:open?450:31),1)))
   resize();window.addEventListener('resize',resize)
@@ -502,7 +549,7 @@ function Shell(){
  const clock=now.toLocaleTimeString('vi-VN',{hour:'2-digit',minute:'2-digit'})
  const date=now.toLocaleDateString('vi-VN',{weekday:'long',day:'numeric',month:'long'})
  const q=clean(query.trim())
- const all:Entry[]=[...library,...shortcuts.filter(s=>!library.some(v=>v[1]===s[1])).map(([id,label]):Entry=>[id,label])]
+ const all:Entry[]=apps?[...library,...shortcuts.filter(s=>!library.some(v=>v[1]===s[1])).map(([id,label]):Entry=>[id,label])]:[]
  const rank=([id,label]:Entry)=>(pins.some(p=>p[0]===id)?0:2)+(clean(label).startsWith(q)?0:1)
  const filtered=all.filter(([id,label])=>clean(label+' '+(id.startsWith('win:')?'':id)).includes(q)).sort((a,b)=>rank(a)-rank(b)||a[1].localeCompare(b[1],'vi'))
 
@@ -541,10 +588,10 @@ function Shell(){
  </div><TideVolume volume={vol[0]} muted={vol[1]} toggle={()=>sound(null,true)} change={n=>{audio([n,vol[1]]);sound(n)}}/></div>
  const theme=<section className="theme" key="theme"><h2>Màu kính</h2><div className="palette">{themes.map(([label,color])=><button key={color} aria-pressed={color===accent} onClick={()=>{localStorage.accent=color;tint(color)}}><i style={{background:color}}>{color===accent&&<Check/>}</i>{label}</button>)}</div>
  <label>Độ đậm của nền <b>{opacity}%</b><input type="range" min="45" max="100" value={opacity} style={{backgroundSize:(opacity-45)/55*100+'% 100%'}} onChange={e=>{localStorage.glassOpacity=e.target.value;shade(+e.target.value)}}/></label>
- <div className="positions"><strong>Vị trí Dock</strong>{['Trái','Trên','Phải','Dưới'].map((name,i)=><button key={i} aria-pressed={side===i} onClick={()=>{localStorage.railSide=String(i);place(i)}}>{name}</button>)}<button role="switch" aria-checked={switcher} onClick={()=>{localStorage.glassAlt=switcher?'0':'1';enable(!switcher)}}>Alt+Tab · {switcher?'Glass':'Windows'}</button></div>
+ <div className="positions"><strong>Vị trí Dock</strong>{['Trái','Trên','Phải','Dưới'].map((name,i)=><button key={i} aria-pressed={side===i} onClick={()=>{localStorage.railSide=String(i);place(i)}}>{name}</button>)}<button role="switch" aria-checked={switcher} onClick={()=>{localStorage[desktopMode?'managedAlt':'glassAlt']=switcher?'0':'1';enable(!switcher)}}>Alt+Tab · {switcher?'Glass':'Windows'}</button></div>
  <div className="actions">
  <button onClick={()=>run('wallpaper')}><Monitor/>Hình nền Windows</button><button onClick={()=>run('exit')}><X/>Đóng Glass Shell</button></div></section>
- const suggested=[...recent.map(key=>all.find(e=>e[0]===key)),...all.filter(e=>/brave|chrome|antigravity|codex|spotify|visual studio code|explorer|notepad/i.test(e[1])),...shortcuts.map(s=>[s[0],s[1]] as Entry)]
+ const suggested=!apps?[]:[...recent.map(key=>all.find(e=>e[0]===key)),...all.filter(e=>/brave|chrome|antigravity|codex|spotify|visual studio code|explorer|notepad/i.test(e[1])),...shortcuts.map(s=>[s[0],s[1]] as Entry)]
  const seen=new Set<string>()
  function unique(rows:(Entry|undefined)[],max=Infinity){
    const out:Entry[]=[]

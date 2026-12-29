@@ -165,13 +165,34 @@ pub async fn clips(pick:Option<String>)->Result<Vec<(String,String)>,String>{
 }
 use std::sync::atomic::{AtomicBool,Ordering::Relaxed};
 static ENABLED:AtomicBool=AtomicBool::new(false);
+static ALT_MODE:AtomicBool=AtomicBool::new(false);
+static WIN_ALONE:AtomicBool=AtomicBool::new(false);
 static SWITCHING:AtomicBool=AtomicBool::new(false);
 static EVENTS:std::sync::OnceLock<std::sync::mpsc::Sender<i32>>=std::sync::OnceLock::new();
 unsafe extern "system" fn switch_key(code:i32,w:WPARAM,l:LPARAM)->LRESULT{
     if code>=0&&ENABLED.load(Relaxed){
         let key=(*(l.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16;
         let down=matches!(w.0 as u32,WM_SYSKEYDOWN|WM_KEYDOWN);
-        if key==VK_TAB.0&&down&&GetAsyncKeyState(VK_MENU.0 as i32)<0&&GetAsyncKeyState(VK_CONTROL.0 as i32)>=0{
+        if crate::desktop::managed()&&(*(l.0 as *const KBDLLHOOKSTRUCT)).flags.0&LLKHF_INJECTED.0==0{
+            if key==VK_LWIN.0||key==VK_RWIN.0{
+                if down{
+                    if GetAsyncKeyState(key as i32)>=0{
+                        WIN_ALONE.store([VK_MENU,VK_CONTROL,VK_SHIFT].iter().all(|v|GetAsyncKeyState(v.0 as i32)>=0),Relaxed);
+                    }
+                }else if WIN_ALONE.swap(false,Relaxed){
+                    // Preserve the Windows key down for shortcuts. Cancel only the standalone Start action.
+                    let mask=VIRTUAL_KEY(0xe8);
+                    let input=[(mask,KEYBD_EVENT_FLAGS(0)),(mask,KEYEVENTF_KEYUP),(VIRTUAL_KEY(key),KEYEVENTF_EXTENDEDKEY|KEYEVENTF_KEYUP)].map(|(v,flags)|INPUT{
+                        r#type:INPUT_KEYBOARD,Anonymous:INPUT_0{ki:KEYBDINPUT{wVk:v,dwFlags:flags,..Default::default()}}
+                    });
+                    if SendInput(&input,std::mem::size_of::<INPUT>() as i32)==3{
+                        if let Some(tx)=EVENTS.get(){let _=tx.send(3);}
+                        return LRESULT(1)
+                    }
+                }
+            }else if down{WIN_ALONE.store(false,Relaxed)}
+        }
+        if ALT_MODE.load(Relaxed)&&key==VK_TAB.0&&down&&GetAsyncKeyState(VK_MENU.0 as i32)<0&&GetAsyncKeyState(VK_CONTROL.0 as i32)>=0{
             SWITCHING.store(true,Relaxed);
             if let Some(tx)=EVENTS.get(){let _=tx.send(if GetAsyncKeyState(VK_SHIFT.0 as i32)<0{-1}else{1});}
             return LRESULT(1)
@@ -192,7 +213,8 @@ pub fn switcher(window:tauri::WebviewWindow,enabled:bool)->Result<(),String>{
     if window.label()!="main"{return Err("main".into())}
     static HOOK:Mutex<Option<usize>>=Mutex::new(None);
     let mut hook=HOOK.lock().unwrap();
-    if !enabled{
+    ALT_MODE.store(enabled,Relaxed);
+    if !enabled&&!crate::desktop::managed(){
         ENABLED.store(false,Relaxed);
         SWITCHING.store(false,Relaxed);
         if let Some(h)=hook.take(){unsafe{let _=UnhookWindowsHookEx(HHOOK(h as *mut _));}}
@@ -202,7 +224,13 @@ pub fn switcher(window:tauri::WebviewWindow,enabled:bool)->Result<(),String>{
     EVENTS.get_or_init(||{
         let (tx,rx)=std::sync::mpsc::channel::<i32>();
         std::thread::spawn(move||{
-            for n in rx{let _=window.eval(format!("window.dispatchEvent(new CustomEvent('switch-task',{{detail:{n}}}))"));}
+            for n in rx{
+                if n==3{
+                    let _=window.eval("window.dispatchEvent(new CustomEvent('open-panel',{detail:'apps'}))");
+                    let _=window.set_focus();
+                    continue
+                }
+                let _=window.eval(format!("window.dispatchEvent(new CustomEvent('switch-task',{{detail:{n}}}))"));}
         });
         tx
     });

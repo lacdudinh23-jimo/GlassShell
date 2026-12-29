@@ -34,9 +34,9 @@ export function useClipboardTracker(enabled:boolean){
  const [image,newImage]=useState(false)
  useEffect(()=>{
    if(!enabled||!isTauri())return
-   let active=true,last=-1,busy=false,timeout=0
+   let active=true,last=-1,busy=false,pending=false,timeout=0
    async function tick(){
-     if(busy)return
+     if(busy){pending=true;return}
      busy=true
      try{
        const [seq,picture]=await invoke<[number,boolean]>('clip_tick',{enabled:localStorage.clipTracking!=='off'})
@@ -47,11 +47,12 @@ export function useClipboardTracker(enabled:boolean){
          }else newImage(false)
          last=seq;window.dispatchEvent(new Event('new-clip'))
        }
-     }catch{}finally{busy=false}
+     }catch{}finally{busy=false;if(pending&&active){pending=false;void tick()}}
    }
    tick()
-   const timer=setInterval(tick,650)
-   return ()=>{active=false;clearInterval(timer);window.clearTimeout(timeout)}
+   window.addEventListener("clip-changed",tick)
+   const timer=setInterval(tick,30000)
+   return ()=>{active=false;window.removeEventListener("clip-changed",tick);clearInterval(timer);window.clearTimeout(timeout)}
  },[enabled])
  return image
 }
@@ -209,4 +210,3 @@ export function useQuota(active:boolean){
  </div></section>
  return {view,caption,primary,provider}
 }
-

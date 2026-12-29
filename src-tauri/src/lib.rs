@@ -1,5 +1,6 @@
 mod antigravity;
 mod extra;
+mod desktop;
 mod clipboard;
 static GEOMETRY:AtomicUsize=AtomicUsize::new(0);
 use std::sync::atomic::AtomicU8;
@@ -26,36 +27,88 @@ async fn wifi()->Result<(String,u8),String>{
     Ok((String::new(),0))
 }
 
-// Ignore our own windows so clicking the rail doesn't change the underlying layout.
 #[tauri::command]
-fn overlap(window:tauri::WebviewWindow)->Option<(bool,usize)>{
-    let m=window.primary_monitor().ok()??;
-    let a=m.work_area();
-    let s=m.scale_factor();
-    unsafe {
+fn memory_target(window:tauri::WebviewWindow,low:bool){
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    use windows::core::Interface;
+    let _=window.with_webview(move|view|unsafe{
+        if let Ok(core)=view.controller().CoreWebView2().and_then(|v|v.cast::<ICoreWebView2_19>()){
+            let _=core.SetMemoryUsageTargetLevel(if low{COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW}else{COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL});
+        }
+    });
+}
+
+fn foreground()->Option<(bool,usize,bool)>{
+    unsafe{
         let f=GetForegroundWindow();
-        if f.0.is_null(){return None;}
+        if f.0.is_null(){return None}
         let mut pid=0;
         GetWindowThreadProcessId(f,Some(&mut pid));
-        if pid==std::process::id(){return None;}
+        if pid==std::process::id(){return None}
         let mut class=[0u16;128];
         let len=GetClassNameW(f,&mut class);
-        let name=String::from_utf16_lossy(&class[..len as usize]);
-        if matches!(name.as_str(),"Progman"|"WorkerW"|"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"){
-            return Some((false,0));
-        }
-        let mut r=windows::Win32::Foundation::RECT::default();
+        if matches!(String::from_utf16_lossy(&class[..len as usize]).as_str(),"Progman"|"WorkerW"|"Shell_TrayWnd"|"Shell_SecondaryTrayWnd"){return Some((false,0,false))}
+        let mut r=RECT::default();
         GetWindowRect(f,&mut r).ok()?;
-        let x=a.position.x;
-        let y=a.position.y;
-        let mid=x+a.size.width as i32/2;
-        let hit=if window.label()=="dock"{
-            r.left<x+(52.*s) as i32 && r.right>x && r.bottom>y && r.top<y+a.size.height as i32
-        }else{
-            r.top<y+(31.*s) as i32 && r.bottom>y && r.left<mid+(94.*s) as i32 && r.right>mid-(94.*s) as i32
-        };
-        Some((hit,f.0 as usize))
+        let monitor=MonitorFromPoint(windows::Win32::Foundation::POINT::default(),MONITOR_DEFAULTTOPRIMARY);
+        let mut info=MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
+        if !GetMonitorInfoW(monitor,&mut info).as_bool(){return None}
+        let screen=info.rcMonitor;
+        let mid=(screen.left+screen.right)/2;
+        let scale=DISPLAY_SCALE.load(Ordering::Relaxed) as i32;
+        let y=info.rcWork.top;
+        let hit=r.top<y+31*scale/100&&r.bottom>y&&r.left<mid+94*scale/100&&r.right>mid-94*scale/100;
+        // Exclude maximised windows with resize borders.
+        let full=r==screen && GetWindowLongW(f,GWL_STYLE) as u32 & WS_CAPTION.0==0;
+        Some((hit,f.0 as usize,full))
     }
+}
+static DISPLAY_SCALE:AtomicUsize=AtomicUsize::new(100);
+static OBSERVER:AtomicUsize=AtomicUsize::new(0);
+#[tauri::command]
+fn observe_desktop(window:tauri::WebviewWindow){
+    use tauri::Manager;
+    if window.label()!="main"{return}
+    let Some(dock)=window.app_handle().get_webview_window("dock") else{return};
+    let generation=OBSERVER.fetch_add(1,Ordering::Relaxed)+1;
+    std::thread::spawn(move||{
+        let mut previous=None;
+        let mut full=false;
+        let mut sequence=0;
+        let mut saver=false;
+        let mut count=0;
+        while generation==OBSERVER.load(Ordering::Relaxed){
+            if count%24==0{
+                let mut power=SYSTEM_POWER_STATUS::default();
+                if unsafe{GetSystemPowerStatus(&mut power)}.is_ok(){saver=power.SystemStatusFlag==1}
+            }
+            count+=1;
+            let current=unsafe{windows::Win32::System::DataExchange::GetClipboardSequenceNumber()};
+            if current!=sequence{
+                sequence=current;
+                let _=window.eval("window.dispatchEvent(new Event('clip-changed'))");
+            }
+            let state=foreground();
+            let fullscreen=state.is_some_and(|v|v.2);
+            if full!=fullscreen{
+                full=fullscreen;
+                for w in [&window,&dock]{
+                    if let Ok(h)=w.hwnd(){unsafe{
+                        let _=SetWindowPos(h,Some(if full{HWND_BOTTOM}else{HWND_TOPMOST}),0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+                    }}
+                }
+            }
+            if previous!=Some((state,saver)){
+                previous=Some((state,saver));
+                let (hit,id,_)=state.unwrap_or_default();
+                let detail=format!("[{hit},{id},{full},{saver},{}]",state.is_some());
+                for w in [&window,&dock]{
+                    let _=w.eval(format!("window.dispatchEvent(new CustomEvent('desktop-change',{{detail:{detail}}}))"));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(if full||saver{650}else{360}));
+        }
+    });
 }
 
 #[tauri::command]
@@ -103,6 +156,7 @@ fn layout(window:tauri::WebviewWindow,keep:bool,expanded:bool,launcher:bool,hidd
     let a=m.work_area();
     let dock=window.label()=="dock";
     let scale=m.scale_factor().min(m.size().width as f64/950.).min(m.size().height as f64/610.);
+    DISPLAY_SCALE.store((scale*100.) as usize,Ordering::Relaxed);
     let (w,h)=if dock {(56.,56.)}else if launcher{(730.,486.)}else if expanded {(886.,450.)}else{(188.,31.)};
     let width=(w*scale).round() as i32;
     let height=(h*scale).round() as i32;
@@ -196,9 +250,10 @@ fn launch(app:tauri::AppHandle,id:&str)->Result<(),String>{
 fn ticks(t:FILETIME)->u64{(t.dwHighDateTime as u64)<<32|t.dwLowDateTime as u64}
 static LAST:Mutex<Option<(u64,u64)>>=Mutex::new(None);
 #[tauri::command]
-fn stats()->[f64;7]{
+fn stats(details:bool)->[f64;7]{
     let mut data=[-1.;7];
     unsafe {
+        if details{
         let [mut i,mut k,mut u]=[FILETIME::default();3];
         if GetSystemTimes(Some(&mut i),Some(&mut k),Some(&mut u)).is_ok(){
             let (total,idle)=(ticks(k)+ticks(u),ticks(i));
@@ -214,6 +269,7 @@ fn stats()->[f64;7]{
         let (mut free,mut size)=(0,0);
         if GetDiskFreeSpaceExW(w!("D:\\"),Some(&mut free),Some(&mut size),None).is_ok(){
             data[3]=free as f64/1073741824.;data[4]=size as f64/1073741824.;
+        }
         }
         let mut battery=SYSTEM_POWER_STATUS::default();
         if GetSystemPowerStatus(&mut battery).is_ok() && battery.BatteryLifePercent<=100 {data[5]=battery.BatteryLifePercent as f64;data[6]=match (battery.ACLineStatus,battery.BatteryFlag){(1,255)=>0.,(1,f) if f&8!=0=>1.,(1,_)=>2.,_=>0.};}
@@ -620,8 +676,9 @@ async fn brightness(value:Option<u8>)->Result<u32,String>{
 }
 
 pub fn run(){
+    if desktop::dispatch(){return}
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![clipboard::paste_files,clipboard::clip_list,clipboard::clip_tick,clipboard::clip_image,clipboard::clip_pick,extra::pick_files,extra::switcher,extra::clips,extra::plans,extra::shelf,extra::file_action,brightness,radio_states,toggle_radio,bluetooth,installed,start_app,start_icon,tasks,task_icon,activate,artwork,power_action,power_menu,overlap,reveal,profile,navigate,wifi,layout,launch,stats,volume,media])
+        .invoke_handler(tauri::generate_handler![desktop::desktop_pulse,clipboard::paste_files,clipboard::clip_list,clipboard::clip_tick,clipboard::clip_image,clipboard::clip_pick,extra::pick_files,extra::switcher,extra::clips,extra::plans,extra::shelf,extra::file_action,brightness,radio_states,toggle_radio,bluetooth,installed,start_app,start_icon,tasks,task_icon,activate,artwork,power_action,power_menu,memory_target,observe_desktop,reveal,profile,navigate,wifi,layout,launch,stats,volume,media])
         .build(tauri::generate_context!()).expect("Glass Shell")
         .run(|app,event|match event{
             tauri::RunEvent::WindowEvent{label,event:tauri::WindowEvent::DragDrop(drop),..} | tauri::RunEvent::WebviewEvent{label,event:tauri::WebviewEvent::DragDrop(drop),..} if label=="main"||label=="dock"=>{
